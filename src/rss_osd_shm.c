@@ -111,7 +111,19 @@ rss_osd_shm_t *rss_osd_create(const char *name, uint32_t width, uint32_t height)
     char shm_name[128];
     make_shm_name(shm_name, sizeof(shm_name), name);
 
-    shm->shm_fd = shm_open(shm_name, O_CREAT | O_RDWR | O_TRUNC, 0600);
+    /* A producer that was killed leaves its file, and the consumer may still
+     * have it mapped. Never shorten it, not even for a moment as O_TRUNC does:
+     * a read past the end is a SIGBUS. A file of the same size is reused and
+     * the consumer goes on with it. One of another size is unlinked: the
+     * consumer keeps the old file until it sees the new inode. */
+    shm->shm_fd = shm_open(shm_name, O_CREAT | O_RDWR, 0600);
+    struct stat st;
+    if (shm->shm_fd >= 0 && fstat(shm->shm_fd, &st) == 0 && st.st_size > 0 &&
+        (size_t)st.st_size != shm->total_size) {
+        shm_unlink(shm_name);
+        close(shm->shm_fd);
+        shm->shm_fd = shm_open(shm_name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    }
     if (shm->shm_fd >= 0)
         fchmod(shm->shm_fd, 0600); /* a reused inode keeps its old mode */
     if (shm->shm_fd < 0) {
@@ -134,8 +146,11 @@ rss_osd_shm_t *rss_osd_create(const char *name, uint32_t width, uint32_t height)
     shm->width = width;
     shm->height = height;
 
-    /* Initialise header. */
+    /* Initialise header, and clear both buffers before magic is written: a
+     * reused file still holds the pictures of the producer before. */
     memset(shm->header, 0, PAGE_SIZE);
+    memset(shm->buf[0], 0, buf_size);
+    memset(shm->buf[1], 0, buf_size);
     shm->header->width = width;
     shm->header->height = height;
     shm->header->stride = stride;
@@ -148,10 +163,6 @@ rss_osd_shm_t *rss_osd_create(const char *name, uint32_t width, uint32_t height)
     /* Write magic LAST with release — consumer acquire-loads it to
      * ensure all header fields are visible (same pattern as ring). */
     atomic_store_explicit(&shm->header->magic, RSS_OSD_MAGIC, memory_order_release);
-
-    /* Clear both buffers. */
-    memset(shm->buf[0], 0, buf_size);
-    memset(shm->buf[1], 0, buf_size);
 
     /* Create eventfd for consumer notification. */
     shm->event_fd = eventfd(0, EFD_NONBLOCK);
