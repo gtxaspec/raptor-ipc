@@ -839,6 +839,46 @@ TEST ring_ref_consumer_survives_header_rewrite(void)
     PASS();
 }
 
+/* A consumer learns from rss_ring_stale() that its producer was replaced,
+ * whether the one before it stopped cleanly (a new file) or was killed (the
+ * ring recreated in the file it left). */
+TEST ring_stale_after_producer_restart(void)
+{
+    rss_ring_t *w = rss_ring_create("t_stale", 4, 4096);
+    ASSERT(w);
+    rss_ring_t *rd = rss_ring_open("t_stale");
+    ASSERT(rd);
+    ASSERT_EQ(false, rss_ring_stale(rd));
+
+    /* Killed: nothing unlinks the file, and the next create() reuses it. */
+    rss_ring_t *w2 = rss_ring_create("t_stale", 4, 4096);
+    ASSERT(w2);
+    ASSERT_EQ(true, rss_ring_stale(rd));
+    ASSERT_EQ(false, rss_ring_stale(w2));
+    rss_ring_close(rd);
+    rd = rss_ring_open("t_stale");
+    ASSERT(rd);
+    ASSERT_EQ(false, rss_ring_stale(rd));
+
+    /* Frames alone do not make a handle stale, a lap included. */
+    uint8_t data[] = {0x77};
+    for (int i = 0; i < 9; i++)
+        ASSERT_EQ(0, rss_ring_publish(w2, data, sizeof(data), 1000 + i, 0, 0, RSS_SRC_SEQ_NONE));
+    ASSERT_EQ(false, rss_ring_stale(rd));
+
+    /* Stopped cleanly: the file is gone, then the name is another file. */
+    rss_ring_destroy(w2);
+    ASSERT_EQ(true, rss_ring_stale(rd));
+    w2 = rss_ring_create("t_stale", 4, 4096);
+    ASSERT(w2);
+    ASSERT_EQ(true, rss_ring_stale(rd));
+
+    rss_ring_close(rd);
+    rss_ring_destroy(w2);
+    rss_ring_destroy(w);
+    PASS();
+}
+
 SUITE(ring_suite)
 {
     RUN_TEST(ring_create_open);
@@ -869,4 +909,5 @@ SUITE(ring_suite)
     RUN_TEST(ring_open_rejects_oversize_region);
     RUN_TEST(ring_open_rejects_bad_refmode_header);
     RUN_TEST(ring_ref_consumer_survives_header_rewrite);
+    RUN_TEST(ring_stale_after_producer_restart);
 }

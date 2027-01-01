@@ -1038,16 +1038,23 @@ int rss_ring_peek_done(rss_ring_t *ring, const rss_ring_slot_t *meta)
     return 0;
 }
 
-/* A producer restart creates a NEW shm file at the same name; the old
- * mapping stays valid but frozen, so a consumer polling it sees
- * nothing change -- and never learns the producer was reborn. Compare
- * the mapped file's identity against the name's current file: a
- * mismatch or a missing file means this handle is stale and the
- * consumer must close and reopen. */
+/* A producer that stopped cleanly unlinked its file, and its successor
+ * creates a NEW one at the same name; the old mapping stays valid but
+ * frozen, so a consumer polling it sees nothing change -- and never
+ * learns the producer was reborn. Compare the mapped file's identity
+ * against the name's current file: a mismatch or a missing file means
+ * this handle is stale and the consumer must close and reopen.
+ *
+ * A producer that was killed leaves its file, and its successor
+ * recreates the ring in it: the same file, under a new incarnation. */
 bool rss_ring_stale(rss_ring_t *ring)
 {
     if (!ring || ring->shm_fd < 0)
         return false;
+
+    if (atomic_load_explicit(&ring->header->incarnation, memory_order_acquire) !=
+        ring->open_incarnation)
+        return true;
 
     struct stat mapped;
     if (fstat(ring->shm_fd, &mapped) != 0)
